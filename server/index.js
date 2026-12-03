@@ -29,6 +29,7 @@ const activeConnectionsByIp = new Map();
 const openRoomsByIp = new Map();
 /** IP -> { count, resetAt, bannedUntil, timer } */
 const connectionAttemptsByIp = new Map();
+const clientIps = new WeakMap();
 
 const app = express();
 app.disable("x-powered-by");
@@ -71,6 +72,31 @@ function leave(roomId, ws) {
   for (const p of room.peers) if (p !== ws) send(p, { type: "peer-left" });
 }
 
+function banIp(ip) {
+  const now = Date.now();
+  let attempts = connectionAttemptsByIp.get(ip);
+  if (!attempts) {
+    attempts = {
+      count: 0,
+      resetAt: now + WS_CONNECTION_WINDOW_MS,
+      bannedUntil: 0,
+      timer: null,
+    };
+    connectionAttemptsByIp.set(ip, attempts);
+  }
+
+  attempts.bannedUntil = now + IP_BAN_MS;
+  clearTimeout(attempts.timer);
+  attempts.timer = setTimeout(() => {
+    if (connectionAttemptsByIp.get(ip) === attempts) connectionAttemptsByIp.delete(ip);
+  }, IP_BAN_MS);
+  attempts.timer.unref();
+
+  for (const client of wss.clients) {
+    if (clientIps.get(client) === ip) client.close(1008, "ip-banned");
+  }
+}
+
 function isConnectionRateLimited(ip) {
   const now = Date.now();
   let attempts = connectionAttemptsByIp.get(ip);
@@ -92,12 +118,7 @@ function isConnectionRateLimited(ip) {
   }
 
   if (attempts.count >= MAX_WS_CONNECTION_ATTEMPTS_PER_MINUTE) {
-    attempts.bannedUntil = now + IP_BAN_MS;
-    clearTimeout(attempts.timer);
-    attempts.timer = setTimeout(() => {
-      if (connectionAttemptsByIp.get(ip) === attempts) connectionAttemptsByIp.delete(ip);
-    }, IP_BAN_MS);
-    attempts.timer.unref();
+    banIp(ip);
     return true;
   }
 
@@ -127,6 +148,7 @@ server.on("upgrade", (request, socket, head) => {
 
 wss.on("connection", (ws, request) => {
   const ip = request.socket.remoteAddress ?? "unknown";
+  clientIps.set(ws, ip);
   activeConnectionsByIp.set(ip, (activeConnectionsByIp.get(ip) ?? 0) + 1);
 
   let roomId = null;
@@ -169,7 +191,9 @@ wss.on("connection", (ws, request) => {
         if (roomId) return send(ws, { type: "error", code: "already-in-room" });
         if (rooms.has(msg.roomId)) return send(ws, { type: "error", code: "exists" });
         if ((openRoomsByIp.get(ip) ?? 0) >= MAX_OPEN_ROOMS_PER_IP) {
-          return send(ws, { type: "error", code: "room-limit" });
+          send(ws, { type: "error", code: "room-limit" });
+          banIp(ip);
+          return;
         }
         const id = msg.roomId;
         const timer = setTimeout(() => {
