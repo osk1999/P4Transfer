@@ -46,6 +46,8 @@ const ERRORS: Record<string, string> = {
   exists: "That room already exists. Create a new link.",
   "not-found": "This link is invalid or has expired.",
   "room-full": "This link is already in use by another device.",
+  "room-limit": "Too many open rooms from this network. Wait for one to close or expire before creating another.",
+  "already-in-room": "This signaling connection is already in a room.",
   expired: "The session expired. Create a new link.",
   "rate-limited": "Too many requests. Wait a moment and try again.",
 };

@@ -15,6 +15,7 @@ const ROOM_TTL_MS = 5 * 60 * 1000;
 const MAX_MSGS_PER_SEC = 30;
 const MAX_WS_CONNECTIONS_PER_IP = 10;
 const MAX_WS_CONNECTION_ATTEMPTS_PER_MINUTE = 30;
+const MAX_OPEN_ROOMS_PER_IP = 5;
 const WS_CONNECTION_WINDOW_MS = 60 * 1000;
 const IP_BAN_MS = 60 * 1000;
 const INITIAL_ACTION_TIMEOUT_MS = 10 * 1000;
@@ -24,6 +25,8 @@ const ROOM_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const rooms = new Map();
 /** IP -> number of currently open WebSockets */
 const activeConnectionsByIp = new Map();
+/** IP -> number of currently open rooms created by that IP */
+const openRoomsByIp = new Map();
 /** IP -> { count, resetAt, bannedUntil, timer } */
 const connectionAttemptsByIp = new Map();
 
@@ -56,6 +59,9 @@ function removeRoom(roomId) {
   if (!room) return null;
   clearTimeout(room.timer);
   rooms.delete(roomId);
+  const openRooms = openRoomsByIp.get(room.ownerIp) ?? 0;
+  if (openRooms <= 1) openRoomsByIp.delete(room.ownerIp);
+  else openRoomsByIp.set(room.ownerIp, openRooms - 1);
   return room;
 }
 
@@ -160,7 +166,11 @@ wss.on("connection", (ws, request) => {
     switch (msg.type) {
       case "create": {
         if (!ROOM_ID_RE.test(msg.roomId ?? "")) return send(ws, { type: "error", code: "bad-room" });
+        if (roomId) return send(ws, { type: "error", code: "already-in-room" });
         if (rooms.has(msg.roomId)) return send(ws, { type: "error", code: "exists" });
+        if ((openRoomsByIp.get(ip) ?? 0) >= MAX_OPEN_ROOMS_PER_IP) {
+          return send(ws, { type: "error", code: "room-limit" });
+        }
         const id = msg.roomId;
         const timer = setTimeout(() => {
           const r = removeRoom(id);
@@ -169,7 +179,8 @@ wss.on("connection", (ws, request) => {
             p.close();
           });
         }, ROOM_TTL_MS);
-        rooms.set(id, { peers: [ws], timer });
+        rooms.set(id, { peers: [ws], timer, ownerIp: ip });
+        openRoomsByIp.set(ip, (openRoomsByIp.get(ip) ?? 0) + 1);
         roomId = id;
         clearTimeout(initialActionTimer);
         return send(ws, { type: "created" });
@@ -177,6 +188,7 @@ wss.on("connection", (ws, request) => {
 
       case "join": {
         if (!ROOM_ID_RE.test(msg.roomId ?? "")) return send(ws, { type: "error", code: "bad-room" });
+        if (roomId) return send(ws, { type: "error", code: "already-in-room" });
         const room = rooms.get(msg.roomId);
         if (!room) return send(ws, { type: "error", code: "not-found" });
         if (room.peers.length >= 2) return send(ws, { type: "error", code: "room-full" });
