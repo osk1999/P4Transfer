@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import QRCode from "qrcode";
 import { TransferSession, type Snapshot } from "./lib/session";
 import { SECRET_RE } from "./lib/crypto";
@@ -14,6 +14,7 @@ function readIncomingSecret(): string | null {
 const incomingSecret = readIncomingSecret();
 
 type View = "home" | "send" | "receive";
+type Theme = "light" | "dark";
 const EMPTY: Snapshot = { phase: "idle", progress: { done: 0, total: 0 } };
 
 function formatBytes(n: number): string {
@@ -46,12 +47,29 @@ function useSession() {
 
 export default function App() {
   const [view, setView] = useState<View>(incomingSecret ? "receive" : "home");
+  const [theme, setTheme] = useState<Theme>(() =>
+    window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
+  );
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
 
   return (
     <div className="shell">
       <header>
-        <h1>P2P Transfer</h1>
+        <h1>P4Transfer</h1>
         <span className="tag">End-to-end encrypted · nothing stored on a server</span>
+        <button
+          className="theme-toggle ghost"
+          type="button"
+          aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+          aria-pressed={theme === "dark"}
+          onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+        >
+          <span aria-hidden="true">{theme === "dark" ? "☀ " : "☾ "}</span>
+          {theme === "dark" ? "Light mode" : "Dark mode"}
+        </button>
       </header>
 
       {!window.isSecureContext && (
