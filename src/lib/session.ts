@@ -174,12 +174,19 @@ export class TransferSession {
   async accept(): Promise<void> {
     const meta = this.meta;
     if (!meta || this.snap.phase !== "consent") return;
+    if (!this.localVerified || !this.remoteVerified) {
+      return this.fail("Cannot accept a file before both devices verify the SAS.");
+    }
     let sink: Sink;
     try {
       sink = await openSink(sanitizeName(meta.name), meta);
     } catch (e) {
       this.sendControl(P.FT.REJECT);
       return this.fail(`Couldn't open a save location: ${P.errText(e)}`);
+    }
+    if (this.snap.phase !== "consent" || !this.localVerified || !this.remoteVerified) {
+      await this.abortSink(sink);
+      return;
     }
     this.receiver = await Receiver.create(meta, sink, {
       send: (buf) => this.dc?.send(buf),
@@ -194,6 +201,11 @@ export class TransferSession {
         this.fail(reason);
       },
     });
+    if (this.snap.phase !== "consent" || !this.localVerified || !this.remoteVerified) {
+      this.receiver = undefined;
+      await this.abortSink(sink);
+      return;
+    }
     this.set({ phase: "transferring", progress: { done: 0, total: meta.totalChunks } });
     this.sendControl(P.FT.ACCEPT);
   }
@@ -332,7 +344,10 @@ export class TransferSession {
       return this.fail(`Received a malformed frame: ${P.errText(e)}`);
     }
     if (f.kind === "chunk") {
-      this.receiver?.chunk(f.index, f.data);
+      if (this.role !== "receiver" || this.snap.phase !== "transferring" || !this.receiver) {
+        return this.fail("Received file data before the transfer was accepted.");
+      }
+      this.receiver.chunk(f.index, f.data);
       return;
     }
     switch (f.type) {
@@ -342,9 +357,23 @@ export class TransferSession {
         break;
       case P.FT.META:
         if (this.role === "receiver") this.onMeta(f.body as P.Meta);
+        else this.fail("Received file details in an invalid session.");
         break;
       case P.FT.ACCEPT:
-        if (this.role === "sender") this.streamFile().catch((e) => this.fail(P.errText(e)));
+        if (
+          this.role !== "sender" ||
+          this.snap.phase !== "awaiting-accept" ||
+          !this.localVerified ||
+          !this.remoteVerified ||
+          !this.file
+        ) {
+          return this.fail("Received acceptance before SAS verification was complete.");
+        }
+        this.set({
+          phase: "transferring",
+          progress: { done: 0, total: Math.ceil(this.file.size / P.CHUNK_SIZE) },
+        });
+        this.streamFile().catch((e) => this.fail(P.errText(e)));
         break;
       case P.FT.REJECT:
         this.fail("The receiver declined the file.");
@@ -397,6 +426,13 @@ export class TransferSession {
   }
 
   private onMeta(meta: P.Meta): void {
+    if (
+      this.snap.phase !== "awaiting-file" ||
+      !this.localVerified ||
+      !this.remoteVerified
+    ) {
+      return this.fail("Received file details before SAS verification was complete.");
+    }
     const valid =
       typeof meta.name === "string" &&
       Number.isSafeInteger(meta.size) &&
@@ -447,6 +483,14 @@ export class TransferSession {
 
   private sendControl(type: number, body?: object): void {
     if (this.dc?.readyState === "open") this.dc.send(P.control(type, body));
+  }
+
+  private async abortSink(sink: Sink): Promise<void> {
+    try {
+      await sink.abort();
+    } catch (e) {
+      this.fail(`Couldn't discard the incomplete file: ${P.errText(e)}`);
+    }
   }
 
   private friendly(e: unknown): string {
